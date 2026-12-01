@@ -24,7 +24,9 @@
 # NOT BOUNDED: `nix flake check` (it also builds the checks, but the adapter does not recognise it).
 #
 # WHAT IT ASSERTS
-#   1. static: every `build` line in scripts/*.sh carries the bridge;
+#   1. static: every `build` line in scripts/*.sh, tests/*.sh and the Justfile carries the bridge
+#      (one file is excluded by name: test_no_nix_gc_override.sh quotes `nix build` as data), and
+#      every script that enters `nix develop .#move` first builds that shell through the bridge;
 #   2. dynamic: N sessions running the real scripts at once never exceed the budget AND exceed 1;
 #   3. `--max-jobs 1 --cores N` arrives right after `build`; the rest of argv (brace-expanded attrs,
 #      --json, -L, ...) is unchanged and in order; `nix flake check` is unchanged (not wrapped);
@@ -179,12 +181,26 @@ fi
 
 # =================================================================================================
 echo "== 1. no build is un-bridged (static, over the real scripts) =="
-# Every executable line of scripts/*.sh that runs `build` through nix/nom/$nix must carry the bridge.
-# `nix flake check` is deliberately not in this set: the adapter does not recognise it.
-builds="$(grep -nE '(nix|nom|\$nix|\$\{nix\}) +build( |$)|nix-build' "$REPO_ROOT"/scripts/*.sh | grep -vE ':[0-9]+:[[:space:]]*#' || true)"
-unbridged="$(printf '%s\n' "$builds" | grep -v 'runquota-bridge\.sh\|"\$bridge" run -- ' | grep . || true)"
-assert_eq "every executable build line in scripts/*.sh carries the bridge" "" "$unbridged"
-assert_eq "the two known build sites are the only ones" 2 "$(printf '%s\n' "$builds" | grep -c .)"
+# Every executable line that runs `build` through nix/nom/$nix must carry the bridge. `nix flake
+# check` is deliberately not in this set: the adapter does not recognise it. This file is not
+# scanned (it quotes the patterns), nor is test_no_nix_gc_override.sh, whose `nix build` lines are
+# strings it greps for, never run.
+scanned=()
+for f in "$REPO_ROOT"/scripts/*.sh "$REPO_ROOT"/tests/*.sh "$REPO_ROOT/Justfile"; do
+  case "$(basename "$f")" in test_runquota_bridge.sh|test_no_nix_gc_override.sh) continue ;; esac
+  scanned+=("$f")
+done
+builds="$(grep -nE '(nix|nom|\$nix|\$\{nix\}) +build( |$)|nix-build' "${scanned[@]}" | grep -vE ':[0-9]+:[[:space:]]*#' || true)"
+unbridged="$(printf '%s\n' "$builds" | grep -v 'runquota-bridge\.sh" run \|"\$bridge" run ' | grep . || true)"
+assert_eq "every executable build line in scripts/, tests/ and the Justfile carries the bridge" "" "$unbridged"
+assert_eq "the six known build sites are the only ones" 6 "$(printf '%s\n' "$builds" | grep -c .)"
+for f in $(grep -lE '^[^#]*nix develop .*#move' "${scanned[@]}"); do
+  if grep -qE 'runquota-bridge\.sh" run -- nix build .*devShells\.\$[a-z]+\.move' "$f"; then
+    pass "$(basename "$f"): the move shell is built under the bridge before nix develop"
+  else
+    fail "$(basename "$f") enters nix develop .#move without building it under the bridge first"
+  fi
+done
 
 echo "== 2. sessions at once, one budget =="
 peak="$(measure_peak bridged)"

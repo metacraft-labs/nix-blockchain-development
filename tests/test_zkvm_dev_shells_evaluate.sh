@@ -25,10 +25,14 @@ SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 prepared_manifests=" "
 nix_args=(--option builders '' --no-write-lock-file --impure)
+# Each source realisation takes a RunQuota lease of one or two slots where the host has RunQuota, and
+# runs unchanged where it does not; the nix adapter lowers --cores to the grant
+# (scripts/runquota-bridge.sh; RQ= turns it off).
+bridge="$REPO/scripts/runquota-bridge.sh"
 
 for name in jolt nexus zkm sp1 risc0; do
   echo "Realizing pinned $name source on this host"
-  nix build "${nix_args[@]}" --max-jobs 1 --cores 2 --no-link --expr "
+  "$bridge" run --width 1:2 -- nix build "${nix_args[@]}" --max-jobs 1 --cores 2 --no-link --expr "
     let
       flake = builtins.getFlake \"$REPO\";
       source = flake.packages.x86_64-linux.\"$name\".src;
@@ -81,7 +85,7 @@ for system in x86_64-linux aarch64-linux aarch64-darwin x86_64-darwin; do
       *" $manifest_drv "*) echo "FAIL: manifest still unavailable after native preparation" >&2; exit 1 ;;
     esac
     nix derivation show "$manifest_drv" >"$SCRATCH/manifest.json"
-    nix build "${nix_args[@]}" --max-jobs 1 --cores 2 --no-link --expr "
+    "$bridge" run --width 1:2 -- nix build "${nix_args[@]}" --max-jobs 1 --cores 2 --no-link --expr "
       let
         flake = builtins.getFlake \"$REPO\";
         pkgs = flake.inputs.nixpkgs.legacyPackages.\${builtins.currentSystem};

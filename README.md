@@ -187,7 +187,13 @@ before. The helper is `scripts/runquota-bridge.sh`.
   adapter cannot bound `nom`; `RQ=` keeps `nom`.
 - Not bounded: `nix flake check` (it also builds the checks, but the adapter does
   not recognise it), and `scripts/nix-eval-jobs.sh` (eval only; it sizes its own
-  workers). The `test-*` Justfile recipes run `nix develop` and are not leased.
+  workers).
+- The `test-*` recipes: `test-move-dev-shell` and `test-sui-mainnet-replay`
+  build the `move` shell through the bridge before they enter `nix develop`
+  (which has no width adapter), so the heavy part, on Linux a source build of
+  `sui`, is leased; `test-zkvm-dev-shells` realises its pinned sources under a
+  lease of one or two slots. What runs inside `nix develop` afterwards is not
+  leased.
 - `--max-jobs 1` and `--cores N` limit LOCAL builds only; remote builder jobs
   are not counted against `max-jobs`.
 - `just test-runquota-bridge` checks the bound against a private `runquotad` and

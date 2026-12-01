@@ -41,6 +41,11 @@ host="$(nix eval --impure --raw --expr builtins.currentSystem)"
 case "$host" in
   *-darwin | aarch64-linux)
     want="$(nix eval --raw --file "$REPO/packages/sui/version.nix")"
+    # Realise the shell under a RunQuota lease first (scripts/runquota-bridge.sh; RQ= turns it off):
+    # `nix develop` has no width adapter, so the heavy part is a bridged `nix build`, and the
+    # `nix develop` calls below find the shell already built.
+    "$REPO/scripts/runquota-bridge.sh" run -- nix build --no-write-lock-file --no-link "$REPO#devShells.$host.move" 2>"$LOG" \
+      || fail "the move shell does not build: $(tail -3 "$LOG")"
     # The shell hook prints a banner on stdout, so keep only sui's own line.
     out="$(nix develop --no-write-lock-file "$REPO#move" -c sui --version 2>"$LOG")" \
       || fail "sui --version failed in the move shell: $(tail -3 "$LOG")"
