@@ -15,9 +15,10 @@
 # WHAT IS STUBBED, AND WHY. `nix` and `nom` are shims first on PATH. The real devShell builds take
 # minutes to hours on a shared host and are forbidden here; the unit under test is WHICH commands reach
 # the bridge and WHAT ARGUMENTS they arrive with, not what nix does. The shim records argv and
-# RUNQUOTA_RUN_WIDTH, then starts one `sleep 0.2537` per build slot nix would use (max-jobs x cores;
-# unconstrained is modelled as 8) and waits. The odd duration is one nothing else on a host runs, so
-# /proc sampling by exact command line counts the CPU slots in use across all sessions. Peaks are read
+# RUNQUOTA_RUN_WIDTH, then starts one `sleep $STUB_SLEEP` per build slot nix would use (max-jobs x
+# cores; unconstrained is modelled as 8) and waits. STUB_SLEEP is unique to this run (an odd duration
+# derived from its pid), so /proc sampling by exact command line counts the CPU slots in use across
+# this run's sessions only, even when another copy of a test of this shape runs on the same host. Peaks are read
 # from /proc every 5 ms, never from a log. Not exercised: real nix's treatment of --max-jobs/--cores,
 # and distributed builds (`--builders`: Nix's build hook does not count remote jobs against max-jobs).
 # NOT BOUNDED: `nix flake check` (it also builds the checks, but the adapter does not recognise it).
@@ -79,14 +80,24 @@ fi
 
 # --- private daemon ------------------------------------------------------------------------------
 export RUNQUOTA_SOCKET="$S/rq.sock" RUNQUOTA_ENDPOINT_SCOPE=private
+# The daemon subtracts the host's background CPU demand (from its busy share) from the budget and
+# stops widening under CPU pressure. On a loaded shared host both vary from run to run and can leave
+# room for a single slot only, which fails the "more than one slot" check for reasons that have
+# nothing to do with the bridge (seen once in 13 runs on a fully busy 32-CPU host). Both are read
+# from files held at zero instead, as runquota's own admission tests do; the bound under test is
+# the budget, which is unchanged.
+printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' >"$S/psi"
+printf '0\n' >"$S/host-busy"
 runquotad --socket "$S/rq.sock" --cpu-milli $((BUDGET * 1000)) --memory-bytes 17179869184 \
-  --no-write-stats --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
+  --no-write-stats --cpu-pressure-file "$S/psi" --host-cpu-busy-file "$S/host-busy" --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
   >"$S/rqd.out" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 100); do runquota status >/dev/null 2>&1 && break; sleep 0.1; done
 runquota status >/dev/null 2>&1 || die "the private runquotad did not answer: $(tail -3 "$S/rqd.log" "$S/rqd.out" 2>/dev/null)"
 
 # --- the nix and nom stubs -----------------------------------------------------------------------
+# Unique to this run: the sampler counts this run's stub slots and no other test's.
+STUB_SLEEP="0.25$(printf '%07d' "$$")"; export STUB_SLEEP
 mkdir -p "$S/bin"
 cat >"$S/bin/nix" <<'EOF2'
 #!/usr/bin/env bash
@@ -113,7 +124,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-for _ in $(seq $((jobs * cores))); do sleep 0.2537 & done
+for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & done
 wait
 EOF2
 chmod +x "$S/bin/nix"; cp "$S/bin/nix" "$S/bin/nom"
@@ -122,7 +133,8 @@ unset RUNQUOTA_RUN_WIDTH RQ NIX_STUB_FAIL
 
 cat >"$S/sample.py" <<'EOF2'
 import os, sys, time
-stop, out = sys.argv[1], sys.argv[2]
+stop, out, dur = sys.argv[1], sys.argv[2], sys.argv[3]
+want = b'sleep\x00' + dur.encode() + b'\x00'
 peak = 0
 while not os.path.exists(stop):
     n = 0
@@ -130,7 +142,7 @@ while not os.path.exists(stop):
         if p.isdigit():
             try:
                 with open('/proc/%s/cmdline' % p, 'rb') as f:
-                    if f.read() == b'sleep\x000.2537\x00':
+                    if f.read() == want:
                         n += 1
             except OSError:
                 pass
@@ -148,7 +160,7 @@ run_scripts() { run_ci >/dev/null 2>&1 && run_ci_all >/dev/null 2>&1; }
 measure_peak() {
   local label="$1" rc_total=0 pids=() sp i p
   rm -f "$S/stop" "$S/peak.$label"; : >"$NIX_STUB_LOG"
-  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" & sp=$!
+  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" & sp=$!
   for i in $(seq "$SESSIONS"); do
     run_scripts & pids+=($!)
   done
