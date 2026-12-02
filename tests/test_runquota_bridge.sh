@@ -24,6 +24,10 @@
 # distributed builds (`--builders`: Nix's build hook does not count remote jobs against max-jobs).
 # NOT BOUNDED: `nix flake check` (it also builds the checks, but the adapter does not recognise it).
 #
+# TIMING. Nothing here depends on how the host schedules the test: a build holds all its slots
+# together until the /proc sampler has made a full pass that began after they were up, and the
+# sessions start only after the sampler's first pass.
+#
 # WHAT IT ASSERTS
 #   1. static: every `build` line in scripts/*.sh, tests/*.sh and the Justfile carries the bridge
 #      (one file is excluded by name: test_no_nix_gc_override.sh quotes `nix build` as data), and
@@ -44,6 +48,9 @@ MUTATE=0
 [ "${1:-}" = "--mutate" ] && MUTATE=1
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUDGET=3
+# The RQ= and --mutate controls must exceed the budget by construction, not by timing: the stub
+# models an unbounded build as 8 slots held together until the sampler has seen them.
+[ 8 -gt "$BUDGET" ] || { echo "test_runquota_bridge: an unbounded build (8 slots) must exceed BUDGET" >&2; exit 2; }
 SESSIONS=6
 PASS=0; FAILED=0
 pass() { PASS=$((PASS + 1)); echo "  ok   $1"; }
@@ -134,7 +141,13 @@ t0="$(date +%s.%N)"
 # slot of a build could start after the first had ended, and a run read a peak of 1.
 slots=()
 for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & slots+=($!); done
+# Keep holding until the sampler (when one is running) has made a full pass that began after the
+# slots were all up, so it sees them however the host schedules it. Bounded at 30 s.
+c0=""; [ -n "${SAMPLER_PASSES:-}" ] && [ -e "$SAMPLER_PASSES" ] && c0="$(cat "$SAMPLER_PASSES" 2>/dev/null)"
 sleep 0.25
+if [ -n "$c0" ]; then
+  for _ in $(seq 300); do c="$(cat "$SAMPLER_PASSES" 2>/dev/null)"; [ "${c:-0}" -ge $((c0 + 2)) ] && break; sleep 0.1; done
+fi
 kill "${slots[@]}" 2>/dev/null
 wait "${slots[@]}" 2>/dev/null || true
 # One write per line, as for the log: when this build held its slots, for the failure dump.
@@ -146,7 +159,8 @@ unset RUNQUOTA_RUN_WIDTH RQ NIX_STUB_FAIL
 
 cat >"$S/sample.py" <<'EOF2'
 import os, sys, time
-stop, out, dur, ready = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+stop, out, dur, ready, passes_file = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+passes = 0
 want = b'sleep\x00' + dur.encode() + b'\x00'
 peak = 0
 while not os.path.exists(stop):
@@ -160,6 +174,10 @@ while not os.path.exists(stop):
             except OSError:
                 pass
     peak = max(peak, n)
+    passes += 1
+    with open(passes_file + '.tmp', 'w') as f:
+        f.write(str(passes))
+    os.replace(passes_file + '.tmp', passes_file)  # a reader never sees half a number
     if not os.path.exists(ready):
         open(ready, 'w').close()  # one full pass done: the caller may start the sessions
     time.sleep(0.005)
@@ -183,15 +201,15 @@ dump_timeline() {
 
 measure_peak() {
   local label="$1" rc_total=0 pids=() sp i p
-  rm -f "$S/stop" "$S/peak.$label" "$S/ready.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
-  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" "$S/ready.$label" & sp=$!
+  rm -rf "$S/stop" "$S/peak.$label" "$S/ready.$label" "$S/passes.$label" "$S/rv.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
+  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" "$S/ready.$label" "$S/passes.$label" & sp=$!
   # Start the sessions only after the sampler has made one full pass over /proc. A sampler that
   # starts late misses the builds and reports a low peak, which passes the budget check without
   # measuring anything (measured: with its start delayed 2.3 s, the peak read 0).
   for _ in $(seq 1200); do [ -e "$S/ready.$label" ] && break; sleep 0.05; done
   [ -e "$S/ready.$label" ] || die "the /proc sampler did not complete a pass within 60 s"
   for i in $(seq "$SESSIONS"); do
-    ( echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; run_scripts; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
+    ( export SAMPLER_PASSES="$S/passes.$label"; echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; run_scripts; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || rc_total=$((rc_total + 1)); done
   : >"$S/stop"; wait "$sp"
