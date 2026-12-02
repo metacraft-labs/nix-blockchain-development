@@ -16,13 +16,14 @@
 # minutes to hours on a shared host and are forbidden here; the unit under test is WHICH commands
 # reach the bridge and WHAT ARGUMENTS they arrive with, not what nix does. The shim records argv and
 # RUNQUOTA_RUN_WIDTH, then starts one `sleep $STUB_SLEEP` per build slot nix would use (max-jobs x
-# cores; unconstrained is modelled as 8), holds them all together for 0.25 s after the last has
-# started, then ends them. STUB_SLEEP is unique to this run (its fraction is derived from its pid),
-# so /proc sampling by exact command line counts the CPU slots in use across this run's sessions
-# only, even when another copy of a test of this shape runs on the same host. Peaks are read from
-# /proc every 5 ms, never from a log. Not exercised: real nix's treatment of --max-jobs/--cores, and
-# distributed builds (`--builders`: Nix's build hook does not count remote jobs against max-jobs).
-# NOT BOUNDED: `nix flake check` (it also builds the checks, but the adapter does not recognise it).
+# cores; unconstrained is modelled as 8), holds them all together until every one is running and the
+# /proc sampler has made a full pass after that (at least 0.25 s), then ends them. STUB_SLEEP is
+# unique to this run (its fraction is derived from its pid), so /proc sampling by exact command line
+# counts the CPU slots in use across this run's sessions only, even when another copy of a test of
+# this shape runs on the same host. Peaks are read from /proc every 5 ms, never from a log. Not
+# exercised: real nix's treatment of --max-jobs/--cores, and distributed builds (`--builders`: Nix's
+# build hook does not count remote jobs against max-jobs). NOT BOUNDED: `nix flake check` (it also
+# builds the checks, but the adapter does not recognise it).
 #
 # TIMING. Nothing here depends on how the host schedules the test: a build holds all its slots
 # together until the /proc sampler has made a full pass that began after they were up, and the
@@ -67,15 +68,31 @@ command -v python3 >/dev/null || die "python3 is required (the /proc sampler)"
 # A Unix socket path is limited to ~100 bytes: keep the scratch directory under a short parent.
 S="$(mktemp -d "/tmp/rqd.XXXXXX")" || die "mktemp failed"
 DAEMON_PID=""
+# stop_daemon PID SOCKET: stop a daemon this script started, and only if the pid still names its
+# socket: TERM, up to 5 s for it to exit (a zombie has exited; it is this script's child), then KILL.
+stop_daemon() {
+  local pid="$1" sock="$2" st
+  [ -n "$pid" ] || return 0
+  ps -o args= -p "$pid" 2>/dev/null | grep -q -- "--socket $sock" || return 0
+  kill "$pid" 2>/dev/null
+  for _ in $(seq 50); do
+    st="$(ps -o stat= -p "$pid" 2>/dev/null)"
+    case "$st" in ''|Z*) return 0 ;; esac
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null
+}
 cleanup() {
+  # Daemons are stopped on every exit, RQB_KEEP included: RQB_KEEP keeps the files, never a process.
+  # (A kept run once left its daemon running for hours after its directory had been deleted.)
+  stop_daemon "$DAEMON_PID" "$S/rq.sock"
   [ -n "${RQB_KEEP:-}" ] && { echo "kept $S" >&2; return; }
-  # Stop only the daemon this script started, and only if the pid still names it.
-  if [ -n "$DAEMON_PID" ] && ps -o args= -p "$DAEMON_PID" 2>/dev/null | grep -q -- "--socket $S/rq.sock"; then
-    kill "$DAEMON_PID" 2>/dev/null
-  fi
   rm -rf "$S"
 }
 trap cleanup EXIT
+# A signal ends the script through `exit`, so the EXIT trap (cleanup) runs then too.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- the tree under test: a scratch copy of the real scripts (or of the mutated ones) ------------
 TREE="$S/tree"
@@ -140,9 +157,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 t0="$(date +%s.%N)"
-# Hold the slots TOGETHER: start them all, keep them for 0.25 s after the last one started, then
-# end them. Separate fixed-length sleeps overlapped only by luck: on a saturated host the second
-# slot of a build could start after the first had ended, and a run read a peak of 1.
+# Hold the slots TOGETHER: start them all, keep them until every one is running and the sampler
+# has made a full pass after that (at least 0.25 s), then end them. Separate fixed-length sleeps
+# overlapped only by luck: on a saturated host the second slot of a build could start after the
+# first had ended, and a run read a peak of 1.
 slots=()
 trap 'kill "${slots[@]}" 2>/dev/null' EXIT   # a stub that is killed leaves no slot behind
 for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & slots+=($!); done
@@ -163,6 +181,7 @@ if [ -n "$c0" ]; then
 fi
 kill "${slots[@]}" 2>/dev/null
 wait "${slots[@]}" 2>/dev/null || true
+slots=()   # reaped: the EXIT trap must not signal pids that may have been reused
 # One write per line, as for the log: when this build held its slots, for the failure dump.
 printf '%s %s W=%s slots=%s\n' "$t0" "$(date +%s.%N)" "${RUNQUOTA_RUN_WIDTH:-unset}" "$((jobs * cores))" >>"$NIX_STUB_TIMELINE"
 EOF2
@@ -214,7 +233,7 @@ dump_timeline() {
 
 measure_peak() {
   local label="$1" rc_total=0 pids=() sp i p
-  rm -rf "$S/stop" "$S/peak.$label" "$S/ready.$label" "$S/passes.$label" "$S/rv.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
+  rm -rf "$S/stop" "$S/peak.$label" "$S/ready.$label" "$S/passes.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
   python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" "$S/ready.$label" "$S/passes.$label" & sp=$!
   # Start the sessions only after the sampler has made one full pass over /proc. A sampler that
   # starts late misses the builds and reports a low peak, which passes the budget check without
