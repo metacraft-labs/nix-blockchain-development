@@ -13,14 +13,15 @@
 # --mutate can edit it; the default run copies it unchanged).
 #
 # WHAT IS STUBBED, AND WHY. `nix` and `nom` are shims first on PATH. The real devShell builds take
-# minutes to hours on a shared host and are forbidden here; the unit under test is WHICH commands reach
-# the bridge and WHAT ARGUMENTS they arrive with, not what nix does. The shim records argv and
+# minutes to hours on a shared host and are forbidden here; the unit under test is WHICH commands
+# reach the bridge and WHAT ARGUMENTS they arrive with, not what nix does. The shim records argv and
 # RUNQUOTA_RUN_WIDTH, then starts one `sleep $STUB_SLEEP` per build slot nix would use (max-jobs x
-# cores; unconstrained is modelled as 8) and waits. STUB_SLEEP is unique to this run (an odd duration
-# derived from its pid), so /proc sampling by exact command line counts the CPU slots in use across
-# this run's sessions only, even when another copy of a test of this shape runs on the same host. Peaks are read
-# from /proc every 5 ms, never from a log. Not exercised: real nix's treatment of --max-jobs/--cores,
-# and distributed builds (`--builders`: Nix's build hook does not count remote jobs against max-jobs).
+# cores; unconstrained is modelled as 8), holds them all together for 0.25 s after the last has
+# started, then ends them. STUB_SLEEP is unique to this run (its fraction is derived from its pid),
+# so /proc sampling by exact command line counts the CPU slots in use across this run's sessions
+# only, even when another copy of a test of this shape runs on the same host. Peaks are read from
+# /proc every 5 ms, never from a log. Not exercised: real nix's treatment of --max-jobs/--cores, and
+# distributed builds (`--builders`: Nix's build hook does not count remote jobs against max-jobs).
 # NOT BOUNDED: `nix flake check` (it also builds the checks, but the adapter does not recognise it).
 #
 # WHAT IT ASSERTS
@@ -82,16 +83,13 @@ fi
 
 # --- private daemon ------------------------------------------------------------------------------
 export RUNQUOTA_SOCKET="$S/rq.sock" RUNQUOTA_ENDPOINT_SCOPE=private
-# The daemon subtracts the host's background CPU demand (from its busy share) from the budget and
-# stops widening under CPU pressure. On a loaded shared host both vary from run to run and can leave
-# room for a single slot only, which fails the "more than one slot" check for reasons that have
-# nothing to do with the bridge (seen once in 13 runs on a fully busy 32-CPU host). Both are read
-# from files held at zero instead, as runquota's own admission tests do; the bound under test is
-# the budget, which is unchanged.
-printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' >"$S/psi"
-printf '0\n' >"$S/host-busy"
+# Isolate the private daemon from this host's configuration. Without --host-config it reads
+# /etc/runquota/runquotad.toml where one exists, and settings there (predictive admission into the
+# tails of running leases, an admission order, a starvation bound) would make what this test
+# measures depend on the host it runs on. The file names only the default it relies on.
+printf '[admission]\npredictive = "off"\n' >"$S/host.toml"
 runquotad --socket "$S/rq.sock" --cpu-milli $((BUDGET * 1000)) --memory-bytes 17179869184 \
-  --no-write-stats --cpu-pressure-file "$S/psi" --host-cpu-busy-file "$S/host-busy" --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
+  --no-write-stats --host-config "$S/host.toml" --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
   >"$S/rqd.out" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 100); do runquota status >/dev/null 2>&1 && break; sleep 0.1; done
@@ -99,13 +97,17 @@ runquota status >/dev/null 2>&1 || die "the private runquotad did not answer: $(
 
 # --- the nix and nom stubs -----------------------------------------------------------------------
 # Unique to this run: the sampler counts this run's stub slots and no other test's.
-STUB_SLEEP="0.25$(printf '%07d' "$$")"; export STUB_SLEEP
+# A slot's command line: a long sleep the stub ends itself, unique to this run (see the header).
+STUB_SLEEP="59.$(printf '%07d' "$$")"; export STUB_SLEEP
 mkdir -p "$S/bin"
 cat >"$S/bin/nix" <<'EOF2'
 #!/usr/bin/env bash
 # test shim: record argv and the granted width, answer like nix, hold the slots a build would use.
 prog="$(basename "$0")"
-{ printf '%s W=%s' "$prog" "${RUNQUOTA_RUN_WIDTH:-unset}"; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >>"$NIX_STUB_LOG"
+# One write per line: sessions append at once, and a line written in pieces (one printf per word)
+# interleaves with another session's (seen: "nix W=unsetnix W=3 [flake] [build] ...").
+line="$(printf '%s W=%s' "$prog" "${RUNQUOTA_RUN_WIDTH:-unset}"; for a in "$@"; do printf ' [%s]' "$a"; done)"
+printf '%s\n' "$line" >>"$NIX_STUB_LOG"
 case "${1:-}" in
   build) ;;
   *) exit 0 ;;                                   # `nix flake check`: recorded, no slots
@@ -126,16 +128,25 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & done
-wait
+t0="$(date +%s.%N)"
+# Hold the slots TOGETHER: start them all, keep them for 0.25 s after the last one started, then
+# end them. Separate fixed-length sleeps overlapped only by luck: on a saturated host the second
+# slot of a build could start after the first had ended, and a run read a peak of 1.
+slots=()
+for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & slots+=($!); done
+sleep 0.25
+kill "${slots[@]}" 2>/dev/null
+wait "${slots[@]}" 2>/dev/null || true
+# One write per line, as for the log: when this build held its slots, for the failure dump.
+printf '%s %s W=%s slots=%s\n' "$t0" "$(date +%s.%N)" "${RUNQUOTA_RUN_WIDTH:-unset}" "$((jobs * cores))" >>"$NIX_STUB_TIMELINE"
 EOF2
 chmod +x "$S/bin/nix"; cp "$S/bin/nix" "$S/bin/nom"
-export PATH="$S/bin:$PATH" NIX_STUB_LOG="$S/stub.log"
+export PATH="$S/bin:$PATH" NIX_STUB_LOG="$S/stub.log" NIX_STUB_TIMELINE="$S/timeline"
 unset RUNQUOTA_RUN_WIDTH RQ NIX_STUB_FAIL
 
 cat >"$S/sample.py" <<'EOF2'
 import os, sys, time
-stop, out, dur = sys.argv[1], sys.argv[2], sys.argv[3]
+stop, out, dur, ready = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 want = b'sleep\x00' + dur.encode() + b'\x00'
 peak = 0
 while not os.path.exists(stop):
@@ -149,6 +160,8 @@ while not os.path.exists(stop):
             except OSError:
                 pass
     peak = max(peak, n)
+    if not os.path.exists(ready):
+        open(ready, 'w').close()  # one full pass done: the caller may start the sessions
     time.sleep(0.005)
 open(out, 'w').write(str(peak))
 EOF2
@@ -159,12 +172,26 @@ run_ci_all() { bash "$TREE/scripts/ci-all.sh" </dev/null; }
 run_scripts() { run_ci >/dev/null 2>&1 && run_ci_all >/dev/null 2>&1; }
 
 # measure_peak <label>: SESSIONS sessions at once, each running both real scripts; print the peak.
+# dump_timeline <label>: when each stub build held its slots and when each session ran, relative to
+# the first session's start; printed when the "more than one slot" check fails, to diagnose it.
+dump_timeline() {
+  echo "  diagnosis: builds (start end width slots), then sessions, seconds from the first session start"
+  local t0; t0="$(sort -k4 -n "$S/sessions.$1" | awk 'NR == 1 { print $4 }')"
+  sort -n "$NIX_STUB_TIMELINE" | awk -v t="$t0" '{ printf "    build %.3f %.3f %s %s\n", $1 - t, $2 - t, $3, $4 }'
+  sort -k4 -n "$S/sessions.$1" | awk -v t="$t0" '{ printf "    session %s %s %.3f %s\n", $2, $3, $4 - t, $5 }'
+}
+
 measure_peak() {
   local label="$1" rc_total=0 pids=() sp i p
-  rm -f "$S/stop" "$S/peak.$label"; : >"$NIX_STUB_LOG"
-  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" & sp=$!
+  rm -f "$S/stop" "$S/peak.$label" "$S/ready.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
+  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" "$S/ready.$label" & sp=$!
+  # Start the sessions only after the sampler has made one full pass over /proc. A sampler that
+  # starts late misses the builds and reports a low peak, which passes the budget check without
+  # measuring anything (measured: with its start delayed 2.3 s, the peak read 0).
+  for _ in $(seq 1200); do [ -e "$S/ready.$label" ] && break; sleep 0.05; done
+  [ -e "$S/ready.$label" ] || die "the /proc sampler did not complete a pass within 60 s"
   for i in $(seq "$SESSIONS"); do
-    run_scripts & pids+=($!)
+    ( echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; run_scripts; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || rc_total=$((rc_total + 1)); done
   : >"$S/stop"; wait "$sp"
@@ -206,6 +233,7 @@ echo "== 2. sessions at once, one budget =="
 peak="$(measure_peak bridged)"
 assert_eq "all $SESSIONS sessions of the real scripts exited 0" 0 "$(cat "$S/rc.bridged")"
 assert_ge "the bridge let more than one build slot run at once (a width above one was really granted)" 2 "$peak"
+[ "$peak" -ge 2 ] || dump_timeline bridged
 if [ "$peak" -le "$BUDGET" ]; then pass "peak concurrent build slots $peak <= budget $BUDGET"; else fail "peak $peak exceeds budget $BUDGET"; fi
 echo "  measured peak $peak of budget $BUDGET across $SESSIONS sessions x 2 scripts"
 builds_logged="$(grep -c '^nix W=[^ ]* \[build\]' "$NIX_STUB_LOG")"
