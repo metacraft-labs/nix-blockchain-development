@@ -95,15 +95,19 @@ export RUNQUOTA_SOCKET="$S/rq.sock" RUNQUOTA_ENDPOINT_SCOPE=private
 # tails of running leases, an admission order, a starvation bound) would make what this test
 # measures depend on the host it runs on. The file names only the default it relies on.
 printf '[admission]\npredictive = "off"\n' >"$S/host.toml"
+# CPU pressure is read from a file held at zero for the same reason. It has no effect in the runquota
+# installed today, where pressure only gates predictive admission and widening; newer builds also
+# hold declared-width admissions on pressure (above a floor of one slot at this budget), and a
+# loaded host would then serialise the leases this test measures.
+printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' >"$S/psi"
 runquotad --socket "$S/rq.sock" --cpu-milli $((BUDGET * 1000)) --memory-bytes 17179869184 \
-  --no-write-stats --host-config "$S/host.toml" --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
+  --no-write-stats --host-config "$S/host.toml" --cpu-pressure-file "$S/psi" --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
   >"$S/rqd.out" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 100); do runquota status >/dev/null 2>&1 && break; sleep 0.1; done
 runquota status >/dev/null 2>&1 || die "the private runquotad did not answer: $(tail -3 "$S/rqd.log" "$S/rqd.out" 2>/dev/null)"
 
 # --- the nix and nom stubs -----------------------------------------------------------------------
-# Unique to this run: the sampler counts this run's stub slots and no other test's.
 # A slot's command line: a long sleep the stub ends itself, unique to this run (see the header).
 STUB_SLEEP="59.$(printf '%07d' "$$")"; export STUB_SLEEP
 mkdir -p "$S/bin"
@@ -140,7 +144,16 @@ t0="$(date +%s.%N)"
 # end them. Separate fixed-length sleeps overlapped only by luck: on a saturated host the second
 # slot of a build could start after the first had ended, and a run read a peak of 1.
 slots=()
+trap 'kill "${slots[@]}" 2>/dev/null' EXIT   # a stub that is killed leaves no slot behind
 for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & slots+=($!); done
+# A fork that has returned is not yet a `sleep` in /proc: wait until every slot has exec'd it
+# (bounded, 5 s per slot), so the sampler passes counted below can see all of them.
+for pid in "${slots[@]}"; do
+  for _ in $(seq 500); do
+    [ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" = "sleep $STUB_SLEEP " ] && break
+    sleep 0.01
+  done
+done
 # Keep holding until the sampler (when one is running) has made a full pass that began after the
 # slots were all up, so it sees them however the host schedules it. Bounded at 30 s.
 c0=""; [ -n "${SAMPLER_PASSES:-}" ] && [ -e "$SAMPLER_PASSES" ] && c0="$(cat "$SAMPLER_PASSES" 2>/dev/null)"
@@ -207,7 +220,13 @@ measure_peak() {
   # starts late misses the builds and reports a low peak, which passes the budget check without
   # measuring anything (measured: with its start delayed 2.3 s, the peak read 0).
   for _ in $(seq 1200); do [ -e "$S/ready.$label" ] && break; sleep 0.05; done
-  [ -e "$S/ready.$label" ] || die "the /proc sampler did not complete a pass within 60 s"
+  if [ ! -e "$S/ready.$label" ]; then
+    # `die` here would only end the $(...) subshell this runs in: stop the sampler, print nothing,
+    # and let the caller fail on the empty peak.
+    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+    echo "test_runquota_bridge: the /proc sampler did not complete a pass within 60 s" >&2
+    return 1
+  fi
   for i in $(seq "$SESSIONS"); do
     ( export SAMPLER_PASSES="$S/passes.$label"; echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; run_scripts; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
   done
@@ -219,8 +238,10 @@ measure_peak() {
 
 if [ "$MUTATE" = 1 ]; then
   peak="$(measure_peak mutated)"
+  [ -n "$peak" ] || die "no peak was measured (mutated)"
   echo "mutated (bridge deleted from the real scripts): peak concurrent build slots = $peak, budget = $BUDGET"
   if [ "$peak" -gt "$BUDGET" ]; then echo "MUTATION KILLED"; exit 0; fi
+  dump_timeline mutated
   echo "MUTATION SURVIVED: the measurement does not depend on the bridge"; exit 1
 fi
 
@@ -249,6 +270,7 @@ done
 
 echo "== 2. sessions at once, one budget =="
 peak="$(measure_peak bridged)"
+[ -n "$peak" ] || die "no peak was measured (bridged)"
 assert_eq "all $SESSIONS sessions of the real scripts exited 0" 0 "$(cat "$S/rc.bridged")"
 assert_ge "the bridge let more than one build slot run at once (a width above one was really granted)" 2 "$peak"
 [ "$peak" -ge 2 ] || dump_timeline bridged
@@ -300,7 +322,9 @@ echo "== 5. the escape hatch and its controls =="
 RQ='' "$TREE/scripts/runquota-bridge.sh" run -- nix build .#x >/dev/null
 assert_eq "RQ= runs nix with no lease and no width flag" "nix W=unset [build] [.#x]" "$(cat "$NIX_STUB_LOG")"
 peak_off="$(RQ='' measure_peak off)"
+[ -n "$peak_off" ] || die "no peak was measured (off)"
 assert_ge "RQ= turns the bridge off: the same sessions then exceed the budget" $((BUDGET + 1)) "$peak_off"
+[ "$peak_off" -gt "$BUDGET" ] || dump_timeline off
 : >"$NIX_STUB_LOG"
 RQ='env RUNQUOTA_RUN_WIDTH=2' "$TREE/scripts/runquota-bridge.sh" run -- nix build .#x >/dev/null
 assert_eq "RQ=<prefix> replaces the prefix (width taken from it)" "nix W=2 [build] [.#x]" "$(cat "$NIX_STUB_LOG")"
@@ -312,7 +336,7 @@ assert_eq "a runquota without the run verb is not used; nix runs unchanged" "nix
 # A PATH of symlinks to just the tools the script and the stub use: whole tool directories (e.g. a Nix
 # profile's bin/) can also hold `runquota`, which would defeat the control.
 mkdir -p "$S/nort"
-for t in bash env tr dirname basename seq sleep cat; do ln -sf "$(command -v "$t")" "$S/nort/$t"; done
+for t in bash env tr dirname basename seq sleep cat date; do ln -sf "$(command -v "$t")" "$S/nort/$t"; done
 : >"$NIX_STUB_LOG"
 PATH="$S/bin:$S/nort" "$TREE/scripts/runquota-bridge.sh" run -- nix build .#x >/dev/null
 assert_eq "with no runquota on PATH nix runs unchanged" "nix W=unset [build] [.#x]" "$(cat "$NIX_STUB_LOG")"
