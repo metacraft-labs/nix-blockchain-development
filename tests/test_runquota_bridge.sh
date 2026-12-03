@@ -29,6 +29,13 @@
 # together until the /proc sampler has made a full pass that began after they were up, and the
 # sessions start only after the sampler's first pass.
 #
+# LIMITS OF ITS PROCESS HANDLING. An interrupt stops what this script started by walking parent
+# links from the processes it recorded (stop_tree), so a descendant that was reparented away from
+# them first (a double fork, or a child whose parent exited) is not found and is left running. Only
+# the concurrent sessions of a measurement are bounded in time (RQB_SESSION_TIMEOUT): the single
+# foreground calls of `run_ci` / `run_ci_all` (the real scripts) elsewhere in the test have no time
+# limit, and a hung one hangs the test.
+#
 # WHAT IT ASSERTS
 #   1. static: every `build` line in scripts/*.sh, tests/*.sh and the Justfile carries the bridge
 #      (one file is excluded by name: test_no_nix_gc_override.sh quotes `nix build` as data), and
@@ -53,6 +60,12 @@ BUDGET=3
 # models an unbounded build as 8 slots held together until the sampler has seen them.
 [ 8 -gt "$BUDGET" ] || { echo "test_runquota_bridge: an unbounded build (8 slots) must exceed BUDGET" >&2; exit 2; }
 SESSIONS=6
+# How long the sessions of one measurement may run before they are stopped and it fails. They take
+# seconds; the bound exists so that a hung `runquota run` or build fails the test instead of hanging it.
+SESSION_TIMEOUT="${RQB_SESSION_TIMEOUT:-300}"
+case "$SESSION_TIMEOUT" in
+  ''|*[!0-9]*|0*) echo "test_runquota_bridge: RQB_SESSION_TIMEOUT must be a positive integer of seconds, not [$SESSION_TIMEOUT]" >&2; exit 2 ;;
+esac
 PASS=0; FAILED=0
 pass() { PASS=$((PASS + 1)); echo "  ok   $1"; }
 fail() { FAILED=$((FAILED + 1)); echo "  FAIL $1"; }
@@ -89,35 +102,48 @@ stop_daemon() {
 # and TERM is delivered to this script only.
 PIDDIR="$S/pids"
 mkdir -p "$PIDDIR" || die "mkdir"
-# How long the sessions of one measurement may run before they are stopped and it fails. They take
-# seconds; the bound exists so that a hung `runquota run` or build fails the test instead of hanging it.
-SESSION_TIMEOUT="${RQB_SESSION_TIMEOUT:-300}"
-# proc_start PID: the process's start time (field 22 of /proc/PID/stat, proc(5)); with the pid it
-# names one process, where a pid alone may name a later process once this one is gone. Fails when
-# there is no such process or it is a zombie (it has exited and only waits to be reaped).
-proc_start() {
-  local s
-  s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+# start_of PID: set START to the process's start time (field 22 of /proc/PID/stat, proc(5)); with
+# the pid it names one process, where a pid alone may name a later process once this one is gone.
+# Fails when there is no such process or it is a zombie (it has exited and only waits to be reaped).
+# Builtins only (no command substitution, no fork), so measure_into can call it while it holds
+# INT and TERM.
+start_of() {
+  local s f
+  START=""
+  { read -r s <"/proc/$1/stat"; } 2>/dev/null || return 1
   s="${s##*) }"   # drop "pid (comm) ": comm may hold spaces, and ends at the last ") "
-  # shellcheck disable=SC2086 # split into the stat fields on purpose
-  set -- $s
-  [ "$1" != Z ] && [ -n "${20:-}" ] && echo "${20}"
+  read -r -a f <<<"$s"
+  [ "${f[0]:-}" != Z ] && [ -n "${f[19]:-}" ] || return 1
+  START="${f[19]}"
 }
+# is_running PID START: PID still names the process that started at START.
+is_running() { start_of "$1" && [ "$START" = "$2" ]; }
 # record_pid NAME PID / forget_pid NAME...: note, or drop the note of, a process cleanup must stop.
-record_pid() { local st; st="$(proc_start "$2")" && echo "$2 $st" >"$PIDDIR/$1"; return 0; }
+record_pid() { start_of "$2" && echo "$2 $START" >"$PIDDIR/$1"; return 0; }
 forget_pid() { local n; for n in "$@"; do rm -f "$PIDDIR/$n"; done; }
+# recorded_running NAME: the process recorded as NAME is still running.
+recorded_running() {
+  local pid st
+  [ -f "$PIDDIR/$1" ] && read -r pid st <"$PIDDIR/$1" && is_running "$pid" "$st"
+}
+# stop_recorded_one NAME: stop the process recorded as NAME, and what it started, if it still runs.
+stop_recorded_one() {
+  local pid st
+  [ -f "$PIDDIR/$1" ] && read -r pid st <"$PIDDIR/$1" && stop_tree "$pid" "$st"
+  return 0
+}
 # stop_tree PID [START]: stop PID and everything it started: TERM, up to 5 s for them to exit, then
 # KILL. With START, only if PID still names the process that started then. Each process is stopped
 # (SIGSTOP) before its children are listed, so none can start another unseen; the list is taken
 # before any is ended, because a child whose parent has gone can no longer be found from it.
 stop_tree() {
   local want="${2:-}" queue=("$1") procs=() p st i
-  if [ -n "$want" ]; then [ "$(proc_start "$1")" = "$want" ] || return 0; fi
+  if [ -n "$want" ]; then is_running "$1" "$want" || return 0; fi
   while [ "${#queue[@]}" -gt 0 ]; do
     p="${queue[0]}"; queue=("${queue[@]:1}")
-    st="$(proc_start "$p")" || continue
+    start_of "$p" || continue
     kill -STOP "$p" 2>/dev/null || continue
-    procs+=("$p:$st")
+    procs+=("$p:$START")
     # shellcheck disable=SC2207 # pids: no spaces or globs
     queue+=($(ps -o pid= --ppid "$p" 2>/dev/null))
   done
@@ -126,11 +152,11 @@ stop_tree() {
   for p in "${procs[@]}"; do kill -CONT "${p%%:*}" 2>/dev/null; done
   for i in $(seq 50); do
     st=0
-    for p in "${procs[@]}"; do [ "$(proc_start "${p%%:*}")" = "${p#*:}" ] && st=1; done
+    for p in "${procs[@]}"; do is_running "${p%%:*}" "${p#*:}" && st=1; done
     [ "$st" = 0 ] && return 0
     sleep 0.1
   done
-  for p in "${procs[@]}"; do [ "$(proc_start "${p%%:*}")" = "${p#*:}" ] && kill -KILL "${p%%:*}" 2>/dev/null; done
+  for p in "${procs[@]}"; do is_running "${p%%:*}" "${p#*:}" && kill -KILL "${p%%:*}" 2>/dev/null; done
   return 0
 }
 # stop_recorded: stop every recorded process still running, with what it started.
@@ -142,6 +168,10 @@ stop_recorded() {
   done
 }
 cleanup() {
+  # A second INT or TERM must not cut cleanup short: it would leave processes SIGSTOPped in the middle
+  # of stop_tree, the daemon running and $S behind. The processes it starts inherit the ignore; none
+  # of them needs either signal.
+  trap '' INT TERM
   # Daemons are stopped on every exit, RQB_KEEP included: RQB_KEEP keeps the files, never a process.
   # (A kept run once left its daemon running for hours after its directory had been deleted.)
   # The sessions and the sampler go first: their `runquota run` clients talk to the daemon.
@@ -292,22 +322,22 @@ dump_timeline() {
   sort -k4 -n "$S/sessions.$1" | awk -v t="$t0" '{ printf "    session %s %s %.3f %s\n", $2, $3, $4 - t, $5 }'
 }
 
-# await_sessions LABEL PID...: wait for the sessions of one measurement, for at most SESSION_TIMEOUT
+# await_sessions LABEL N: wait for sessions 1..N of one measurement, for at most SESSION_TIMEOUT
 # seconds in all. A plain `wait` has no bound, and one hung `runquota run` or build hung the test.
-# `kill -0` fails once the shell has reaped a session, so the caller's `wait` then only collects its
-# status. On time-out, stop the sessions still running (and what they started) and fail.
+# Each session is followed through its record (pid and start time), so a pid reused after it ended
+# is never mistaken for it; the caller's `wait` then only collects the statuses. On time-out, stop
+# the sessions still running (and what they started) and fail.
 await_sessions() {
-  local label="$1" deadline=$((SECONDS + SESSION_TIMEOUT)) p late=0
-  shift
-  for p in "$@"; do
-    while kill -0 "$p" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+  local label="$1" n="$2" deadline=$((SECONDS + SESSION_TIMEOUT)) i late=0
+  for i in $(seq "$n"); do
+    while recorded_running "$label.session.$i" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
   done
-  for p in "$@"; do
-    kill -0 "$p" 2>/dev/null || continue
-    late=$((late + 1)); stop_tree "$p"
+  for i in $(seq "$n"); do
+    recorded_running "$label.session.$i" || continue
+    late=$((late + 1)); stop_recorded_one "$label.session.$i"
   done
   [ "$late" = 0 ] && return 0
-  echo "test_runquota_bridge: $late of $# sessions ($label) did not finish within $SESSION_TIMEOUT s (RQB_SESSION_TIMEOUT); they were stopped" >&2
+  echo "test_runquota_bridge: $late of $n sessions ($label) did not finish within $SESSION_TIMEOUT s (RQB_SESSION_TIMEOUT); they were stopped" >&2
   return 1
 }
 
@@ -316,10 +346,16 @@ await_sessions() {
 # only once a command substitution has ended, so an INT or TERM would otherwise reach cleanup only
 # after every session had finished. Recorded, so cleanup stops it and what it started.
 measure_into() {
-  local out="$S/measure.$2" mp
+  local out="$S/measure.$2" mp pending=""
   : >"$out"
+  # Between the fork and its record an interrupt would leave the measurement unrecorded: hold INT and
+  # TERM across that gap (noted, not acted on; the background child gets the default actions back),
+  # then act on one that came. record_pid uses builtins only, so no fork defers the trap further.
+  trap 'pending=130' INT; trap 'pending=143' TERM
   measure_peak "$2" >"$out" & mp=$!
   record_pid "$2.measure" "$mp"
+  trap 'exit 130' INT; trap 'exit 143' TERM
+  [ -n "$pending" ] && exit "$pending"
   wait "$mp"
   forget_pid "$2.measure"
   printf -v "$1" '%s' "$(cat "$out")"
@@ -335,9 +371,9 @@ measure_peak() {
   # measuring anything (measured: with its start delayed 2.3 s, the peak read 0).
   for _ in $(seq 1200); do [ -e "$S/ready.$label" ] && break; sleep 0.05; done
   if [ ! -e "$S/ready.$label" ]; then
-    # `die` here would only end the $(...) subshell this runs in: stop the sampler, print nothing,
-    # and let the caller fail on the empty peak.
-    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null; forget_pid "$label.sampler"
+    # `die` here would only end the background subshell measure_into runs this in: stop the
+    # sampler, print nothing, and let the caller fail on the empty peak.
+    : >"$S/stop"; stop_recorded_one "$label.sampler"; wait "$sp" 2>/dev/null; forget_pid "$label.sampler"
     echo "test_runquota_bridge: the /proc sampler did not complete a pass within 60 s" >&2
     return 1
   fi
@@ -345,8 +381,8 @@ measure_peak() {
     ( export SAMPLER_PASSES="$S/passes.$label"; echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; run_scripts; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
     record_pid "$label.session.$i" "$!"
   done
-  if ! await_sessions "$label" "${pids[@]}"; then
-    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+  if ! await_sessions "$label" "${#pids[@]}"; then
+    : >"$S/stop"; stop_recorded_one "$label.sampler"; wait "$sp" 2>/dev/null
     forget_pid "$label.sampler"; rm -f "$PIDDIR/$label".session.*
     return 1
   fi
