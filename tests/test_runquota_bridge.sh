@@ -82,9 +82,70 @@ stop_daemon() {
   done
   kill -9 "$pid" 2>/dev/null
 }
+# --- processes started during a measurement -------------------------------------------------------
+# measure_peak runs the sampler and the sessions in the background. Each is recorded here as
+# "<pid> <start time>", so cleanup can stop the ones still running when the script is interrupted:
+# a Ctrl-C does not reach them (a non-interactive shell starts background jobs with SIGINT ignored),
+# and TERM is delivered to this script only.
+PIDDIR="$S/pids"
+mkdir -p "$PIDDIR" || die "mkdir"
+# How long the sessions of one measurement may run before they are stopped and it fails. They take
+# seconds; the bound exists so that a hung `runquota run` or build fails the test instead of hanging it.
+SESSION_TIMEOUT="${RQB_SESSION_TIMEOUT:-300}"
+# proc_start PID: the process's start time (field 22 of /proc/PID/stat, proc(5)); with the pid it
+# names one process, where a pid alone may name a later process once this one is gone. Fails when
+# there is no such process or it is a zombie (it has exited and only waits to be reaped).
+proc_start() {
+  local s
+  s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  s="${s##*) }"   # drop "pid (comm) ": comm may hold spaces, and ends at the last ") "
+  # shellcheck disable=SC2086 # split into the stat fields on purpose
+  set -- $s
+  [ "$1" != Z ] && [ -n "${20:-}" ] && echo "${20}"
+}
+# record_pid NAME PID / forget_pid NAME...: note, or drop the note of, a process cleanup must stop.
+record_pid() { local st; st="$(proc_start "$2")" && echo "$2 $st" >"$PIDDIR/$1"; return 0; }
+forget_pid() { local n; for n in "$@"; do rm -f "$PIDDIR/$n"; done; }
+# stop_tree PID [START]: stop PID and everything it started: TERM, up to 5 s for them to exit, then
+# KILL. With START, only if PID still names the process that started then. Each process is stopped
+# (SIGSTOP) before its children are listed, so none can start another unseen; the list is taken
+# before any is ended, because a child whose parent has gone can no longer be found from it.
+stop_tree() {
+  local want="${2:-}" queue=("$1") procs=() p st i
+  if [ -n "$want" ]; then [ "$(proc_start "$1")" = "$want" ] || return 0; fi
+  while [ "${#queue[@]}" -gt 0 ]; do
+    p="${queue[0]}"; queue=("${queue[@]:1}")
+    st="$(proc_start "$p")" || continue
+    kill -STOP "$p" 2>/dev/null || continue
+    procs+=("$p:$st")
+    # shellcheck disable=SC2207 # pids: no spaces or globs
+    queue+=($(ps -o pid= --ppid "$p" 2>/dev/null))
+  done
+  [ "${#procs[@]}" -gt 0 ] || return 0
+  for p in "${procs[@]}"; do kill -TERM "${p%%:*}" 2>/dev/null; done
+  for p in "${procs[@]}"; do kill -CONT "${p%%:*}" 2>/dev/null; done
+  for i in $(seq 50); do
+    st=0
+    for p in "${procs[@]}"; do [ "$(proc_start "${p%%:*}")" = "${p#*:}" ] && st=1; done
+    [ "$st" = 0 ] && return 0
+    sleep 0.1
+  done
+  for p in "${procs[@]}"; do [ "$(proc_start "${p%%:*}")" = "${p#*:}" ] && kill -KILL "${p%%:*}" 2>/dev/null; done
+  return 0
+}
+# stop_recorded: stop every recorded process still running, with what it started.
+stop_recorded() {
+  local f pid st
+  for f in "$PIDDIR"/*; do
+    [ -f "$f" ] || continue
+    read -r pid st <"$f" && stop_tree "$pid" "$st"
+  done
+}
 cleanup() {
   # Daemons are stopped on every exit, RQB_KEEP included: RQB_KEEP keeps the files, never a process.
   # (A kept run once left its daemon running for hours after its directory had been deleted.)
+  # The sessions and the sampler go first: their `runquota run` clients talk to the daemon.
+  stop_recorded
   stop_daemon "$DAEMON_PID" "$S/rq.sock"
   [ -n "${RQB_KEEP:-}" ] && { echo "kept $S" >&2; return; }
   rm -rf "$S"
@@ -231,10 +292,44 @@ dump_timeline() {
   sort -k4 -n "$S/sessions.$1" | awk -v t="$t0" '{ printf "    session %s %s %.3f %s\n", $2, $3, $4 - t, $5 }'
 }
 
+# await_sessions LABEL PID...: wait for the sessions of one measurement, for at most SESSION_TIMEOUT
+# seconds in all. A plain `wait` has no bound, and one hung `runquota run` or build hung the test.
+# `kill -0` fails once the shell has reaped a session, so the caller's `wait` then only collects its
+# status. On time-out, stop the sessions still running (and what they started) and fail.
+await_sessions() {
+  local label="$1" deadline=$((SECONDS + SESSION_TIMEOUT)) p late=0
+  shift
+  for p in "$@"; do
+    while kill -0 "$p" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+  done
+  for p in "$@"; do
+    kill -0 "$p" 2>/dev/null || continue
+    late=$((late + 1)); stop_tree "$p"
+  done
+  [ "$late" = 0 ] && return 0
+  echo "test_runquota_bridge: $late of $# sessions ($label) did not finish within $SESSION_TIMEOUT s (RQB_SESSION_TIMEOUT); they were stopped" >&2
+  return 1
+}
+
+# measure_into VAR LABEL: set VAR to the peak measure_peak LABEL prints (empty when it failed). It
+# runs measure_peak in the background and waits for it rather than inside $(...): bash runs a trap
+# only once a command substitution has ended, so an INT or TERM would otherwise reach cleanup only
+# after every session had finished. Recorded, so cleanup stops it and what it started.
+measure_into() {
+  local out="$S/measure.$2" mp
+  : >"$out"
+  measure_peak "$2" >"$out" & mp=$!
+  record_pid "$2.measure" "$mp"
+  wait "$mp"
+  forget_pid "$2.measure"
+  printf -v "$1" '%s' "$(cat "$out")"
+}
+
 measure_peak() {
   local label="$1" rc_total=0 pids=() sp i p
   rm -rf "$S/stop" "$S/peak.$label" "$S/ready.$label" "$S/passes.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
   python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" "$S/ready.$label" "$S/passes.$label" & sp=$!
+  record_pid "$label.sampler" "$sp"
   # Start the sessions only after the sampler has made one full pass over /proc. A sampler that
   # starts late misses the builds and reports a low peak, which passes the budget check without
   # measuring anything (measured: with its start delayed 2.3 s, the peak read 0).
@@ -242,21 +337,28 @@ measure_peak() {
   if [ ! -e "$S/ready.$label" ]; then
     # `die` here would only end the $(...) subshell this runs in: stop the sampler, print nothing,
     # and let the caller fail on the empty peak.
-    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null; forget_pid "$label.sampler"
     echo "test_runquota_bridge: the /proc sampler did not complete a pass within 60 s" >&2
     return 1
   fi
   for i in $(seq "$SESSIONS"); do
     ( export SAMPLER_PASSES="$S/passes.$label"; echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; run_scripts; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
+    record_pid "$label.session.$i" "$!"
   done
+  if ! await_sessions "$label" "${pids[@]}"; then
+    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+    forget_pid "$label.sampler"; rm -f "$PIDDIR/$label".session.*
+    return 1
+  fi
   for p in "${pids[@]}"; do wait "$p" || rc_total=$((rc_total + 1)); done
   : >"$S/stop"; wait "$sp"
+  forget_pid "$label.sampler"; rm -f "$PIDDIR/$label".session.*
   echo "$rc_total" >"$S/rc.$label"
   cat "$S/peak.$label"
 }
 
 if [ "$MUTATE" = 1 ]; then
-  peak="$(measure_peak mutated)"
+  measure_into peak mutated
   [ -n "$peak" ] || die "no peak was measured (mutated)"
   echo "mutated (bridge deleted from the real scripts): peak concurrent build slots = $peak, budget = $BUDGET"
   if [ "$peak" -gt "$BUDGET" ]; then echo "MUTATION KILLED"; exit 0; fi
@@ -288,7 +390,7 @@ for f in $(grep -lE '^[^#]*nix develop .*#move' "${scanned[@]}"); do
 done
 
 echo "== 2. sessions at once, one budget =="
-peak="$(measure_peak bridged)"
+measure_into peak bridged
 [ -n "$peak" ] || die "no peak was measured (bridged)"
 assert_eq "all $SESSIONS sessions of the real scripts exited 0" 0 "$(cat "$S/rc.bridged")"
 assert_ge "the bridge let more than one build slot run at once (a width above one was really granted)" 2 "$peak"
@@ -340,7 +442,7 @@ echo "== 5. the escape hatch and its controls =="
 : >"$NIX_STUB_LOG"
 RQ='' "$TREE/scripts/runquota-bridge.sh" run -- nix build .#x >/dev/null
 assert_eq "RQ= runs nix with no lease and no width flag" "nix W=unset [build] [.#x]" "$(cat "$NIX_STUB_LOG")"
-peak_off="$(RQ='' measure_peak off)"
+RQ='' measure_into peak_off off
 [ -n "$peak_off" ] || die "no peak was measured (off)"
 assert_ge "RQ= turns the bridge off: the same sessions then exceed the budget" $((BUDGET + 1)) "$peak_off"
 [ "$peak_off" -gt "$BUDGET" ] || dump_timeline off
