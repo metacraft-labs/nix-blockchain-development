@@ -12,6 +12,9 @@
 
   inputs = {
     nixos-modules.url = "github:metacraft-labs/devops-modules";
+    # The org's single Reprobuild pin (`pins/reprobuild.json`); read for the
+    # `ci` shell's RunQuota, see `runquota` below.
+    metacraft-github-actions.url = "github:metacraft-labs/metacraft-github-actions/dev";
 
     nixpkgs.follows = "nixos-modules/nixpkgs";
     nixpkgs-unstable.follows = "nixos-modules/nixpkgs-unstable";
@@ -63,6 +66,21 @@
           pkgs,
           ...
         }:
+        let
+          # RunQuota for the `ci` shell, so `just test-runquota-bridge` (which
+          # needs `runquota` and `runquotad`) runs there and in CI. It comes
+          # from the org's single Reprobuild pin, metacraft-github-actions'
+          # `pins/reprobuild.json`, which devops-modules also reads for its
+          # `packages.<system>.runquota`: this is the RunQuota the pinned
+          # `repro` locks. It is read from the pin directly because the
+          # devops-modules revision this flake locks predates that export, and
+          # the RunQuota its own Reprobuild input locks is too old for the test
+          # (its runquotad has no --cpu-pressure-file). `getFlake` stays pure:
+          # the pin's flakeRef carries both rev and narHash.
+          runquota =
+            (builtins.getFlake inputs.metacraft-github-actions.pins.reprobuild.flakeRef)
+            .inputs.runquota-src.packages.${system}.default;
+        in
         {
           _module.args.pkgs = import nixpkgs {
             inherit system;
@@ -94,7 +112,7 @@
                 inherit pkgs self';
               };
               ci = import ./shells/ci.nix {
-                inherit pkgs config;
+                inherit pkgs config runquota;
               };
               evm = import ./shells/evm.nix { inherit pkgs; };
               move = import ./shells/move.nix { inherit pkgs self'; };
