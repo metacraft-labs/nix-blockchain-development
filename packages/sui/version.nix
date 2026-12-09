@@ -19,4 +19,4 @@
 #   - prebuilt.nix hash of each release archive it lists (macOS, ubuntu-aarch64):
 #       nix-prefetch-url https://github.com/MystenLabs/sui/releases/download/mainnet-v<version>/sui-mainnet-v<version>-<arch>.tgz
 # (convert each printed hash with `nix hash convert --hash-algo sha256`).
-"1.82.3"
+"1.85.3"

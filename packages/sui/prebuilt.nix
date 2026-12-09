@@ -18,7 +18,7 @@
 #    autoPatchelfHook points its interpreter and RUNPATH into the store.
 #
 # Release assets:
-# https://github.com/MystenLabs/sui/releases/tag/mainnet-v1.82.3
+# https://github.com/MystenLabs/sui/releases/tag/mainnet-v1.85.3
 {
   lib,
   stdenv,
@@ -34,15 +34,15 @@ let
   assets = {
     aarch64-darwin = {
       arch = "macos-arm64";
-      hash = "sha256-hh+IM8XHAIyGrKUOklBDuqjgQzLcvYRsxsMeoO7ha+k=";
+      hash = "sha256-Fp5BRLCk4L4RDlAX5fSVntZwTHmMslvwexVf69aeE94=";
     };
     x86_64-darwin = {
       arch = "macos-x86_64";
-      hash = "sha256-6hdFYNOmqZ04jwYhkEXRHbfquoKH+bhA3AFq92Y1+sU=";
+      hash = "sha256-ZZtuHkpNmIapEiLfXh05efc1jt+oP83XI3JJrlJrjak=";
     };
     aarch64-linux = {
       arch = "ubuntu-aarch64";
-      hash = "sha256-GUamLVebHB/ocl1MXCKz117gMSqXzMcm5U3sj5ZrwOY=";
+      hash = "sha256-YGQnQyOujeFhkgmT2IJjOEhy/SliZrVkb8uaxxaDKl0=";
     };
   };
 

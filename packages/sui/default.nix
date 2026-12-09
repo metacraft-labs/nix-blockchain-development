@@ -16,7 +16,7 @@ let
     owner = "MystenLabs";
     repo = "sui";
     rev = "mainnet-v${version}";
-    hash = "sha256-bBldssmoc+SAtdB62VJ9bh/yAz4PdJnpkiLPJ7uzEPg=";
+    hash = "sha256-ta4seJsCLeeOxx3FvI1fMk3rCO3weTB4qm9xyqL96gY=";
   };
 
   version = import ./version.nix;
@@ -34,9 +34,10 @@ let
   #    tabled/examples/show/LICENSE -> ../../LICENSE, but tabled/LICENSE
   #    doesn't exist (only tabled/LICENSE-MIT). crane's rg --follow --files
   #    fails when it encounters the dangling symlink.
-  #  - mysten-sim (6b8e1e8, locked by sui 1.82.3; 213e543, locked by 1.68.1,
-  #    is the same) declares `readme = "README.md"` in
-  #    mocked-crates/futures-timer/Cargo.toml without shipping that file, and
+  #  - mysten-sim (e854552, locked by sui 1.85.3; 6b8e1e8, locked by 1.82.3,
+  #    and 213e543, locked by 1.68.1, are the same) declares
+  #    `readme = "README.md"` in mocked-crates/futures-timer/Cargo.toml
+  #    without shipping that file, and
   #    the cargo crane vendors with refuses the crate ("readme `README.md`
   #    does not appear to exist"). Older toolchains accepted it, which is why
   #    1.68.1 was once built and cached; rebuilt with the current inputs it
