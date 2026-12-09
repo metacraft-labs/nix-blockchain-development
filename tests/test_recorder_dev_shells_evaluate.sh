@@ -32,13 +32,25 @@
 #      never dispatches work to another machine, and the export checks above
 #      force only attribute names.
 #
+# Evaluating a Darwin shell on another host still imports from fixed-output
+# derivations built for Darwin (crane reads circ's Cargo.lock out of its
+# GitHub source, for one), which this host cannot build. Each evaluation
+# therefore runs through native_eval (tests/lib-native-fixed-outputs.sh): it
+# produces those exact, hash-verified outputs with this host's own fetcher and
+# evaluates again, so the result no longer depends on whether this host's
+# store already held them. Nothing else is prepared, and the evaluated
+# derivations are unchanged.
+#
 #   bash tests/test_recorder_dev_shells_evaluate.sh
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fail() { echo "FAIL: $*" >&2; exit 1; }
-LOG="$(mktemp)"
-trap 'rm -f "$LOG"' EXIT
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
+LOG="$SCRATCH/eval-error"
 nix_args=(--no-write-lock-file --impure --option builders '')
+# shellcheck source=tests/lib-native-fixed-outputs.sh
+source "$REPO/tests/lib-native-fixed-outputs.sh"
 
 for system in x86_64-linux aarch64-linux aarch64-darwin x86_64-darwin; do
   echo "Checking recorder shell exports for $system"
@@ -46,7 +58,7 @@ for system in x86_64-linux aarch64-linux aarch64-darwin x86_64-darwin; do
     *-linux) want=true ;;
     *) want=false ;;
   esac
-  nix eval "${nix_args[@]}" --json --expr "
+  native_eval "$SCRATCH/result" "$LOG" "${nix_args[@]}" --json --expr "
     let
       flake = builtins.getFlake \"$REPO\";
       shells = flake.devShells.\"$system\";
@@ -61,17 +73,17 @@ for system in x86_64-linux aarch64-linux aarch64-darwin x86_64-darwin; do
         || throw \"packages.$system.\${package} is \${yn (builtins.hasAttr package packages)}, want \${yn want}\";
       true
     ) sdk
-  " >/dev/null 2>"$LOG" || fail "$system: $(grep 'error: ' "$LOG" | tail -1 | sed 's/^ *//')"
+  " || fail "$system: $(grep 'error: ' "$LOG" | tail -1 | sed 's/^ *//')"
 done
 
 for system in aarch64-darwin x86_64-darwin; do
   for shell in move polkavm cairo leo circom-recorder; do
     echo "Evaluating devShells.$system.$shell"
-    nix eval "${nix_args[@]}" --raw "$REPO#devShells.$system.$shell.drvPath" >/dev/null 2>"$LOG" \
+    native_eval "$SCRATCH/result" "$LOG" "${nix_args[@]}" --raw "$REPO#devShells.$system.$shell.drvPath" \
       || fail "devShells.$system.$shell does not evaluate: $(grep 'error: ' "$LOG" | tail -1 | sed 's/^ *//')"
   done
 done
 echo "Evaluating devShells.aarch64-darwin.default"
-nix eval "${nix_args[@]}" --raw "$REPO#devShells.aarch64-darwin.default.drvPath" >/dev/null 2>"$LOG" \
+native_eval "$SCRATCH/result" "$LOG" "${nix_args[@]}" --raw "$REPO#devShells.aarch64-darwin.default.drvPath" \
   || fail "devShells.aarch64-darwin.default does not evaluate: $(grep 'error: ' "$LOG" | tail -1 | sed 's/^ *//')"
 echo "PASS: recorder shells are exported where their SDK exists, and the Darwin ones evaluate"
