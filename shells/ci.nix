@@ -1,4 +1,9 @@
-{ pkgs, config, ... }:
+{
+  pkgs,
+  config,
+  runquota,
+  ...
+}:
 let
   # git-hooks.nix installs `.pre-commit-config.yaml` and git hooks into
   # `git rev-parse --show-toplevel` of the directory the shell is entered
@@ -49,11 +54,26 @@ let
   '';
 in
 pkgs.mkShellNoCC {
-  packages = with pkgs; [
-    jq
-    nix-eval-jobs
-    figlet
-  ];
+  packages =
+    with pkgs;
+    [
+      jq
+      nix-eval-jobs
+      figlet
+      # The git-hooks installer in the shellHook looks git up on PATH, so
+      # without it the shell entered with a clean environment (`nix develop
+      # -i`) cannot install its hooks.
+      git
+      just
+      # tests/test_runquota_bridge.sh: a private `runquotad` and the real
+      # `runquota run`, a python3 /proc sampler, and `ps`. This is the shell
+      # .envrc and repro.nim enter, and the one CI runs the test in.
+      runquota
+      python3
+    ]
+    # The test samples /proc and walks `ps --ppid`, so it is Linux-only, and
+    # procps' `ps` is the one it is written against.
+    ++ lib.optionals stdenv.hostPlatform.isLinux [ procps ];
 
   shellHook = ''
     figlet -w"''${COLUMNS:-80}" "nix-blockchain-development"

@@ -2572,6 +2572,22 @@
         "type": "github"
       }
     },
+    "metacraft-github-actions": {
+      "locked": {
+        "lastModified": 1796324692,
+        "narHash": "sha256-CNNqCQ6gXmWpRszOcA2c3LWNoZz6rq0RreDVz/r8PZw=",
+        "owner": "metacraft-labs",
+        "repo": "metacraft-github-actions",
+        "rev": "b10addf052769496028bf5b8e16927f59e96eba5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "metacraft-labs",
+        "ref": "dev",
+        "repo": "metacraft-github-actions",
+        "type": "github"
+      }
+    },
     "microvm": {
       "inputs": {
         "nixpkgs": [
@@ -4847,6 +4863,7 @@
           "nixos-modules",
           "flake-utils"
         ],
+        "metacraft-github-actions": "metacraft-github-actions",
         "nix2container": [
           "nixos-modules",
           "nix2container"

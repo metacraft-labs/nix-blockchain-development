@@ -25,13 +25,21 @@ eval-packages eval-system=system:
 generate-matrix:
   "{{root-dir}}/scripts/ci-matrix.sh"
 
+# RunQuota bridge check: runs the real scripts/ci.sh and scripts/ci-all.sh
+# against a private runquotad with a stub `nix` and asserts the lease bounds
+# their concurrency. `just test-runquota-bridge --mutate` deletes the bridge
+# from a copy and shows the same measurement then exceeds the budget.
+test-runquota-bridge *args:
+    bash tests/test_runquota_bridge.sh {{args}}
+
 # Entering the `ci` dev shell from another git repository must write nothing
 # there. Runs `nix develop`, so it is not part of the in-shell recipes.
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
 
-# The `move` dev shell evaluates on both Darwin systems and, on a Mac, carries
-# a `sui` of the pinned version built with tracing. Runs `nix develop`.
+# The `move` dev shell evaluates on both Darwin systems and aarch64-linux and,
+# on those hosts, carries a `sui` of the pinned version built with tracing.
+# Runs `nix develop`.
 test-move-dev-shell:
     bash tests/test_move_dev_shell_evaluates.sh
 
@@ -49,3 +57,8 @@ test-zkvm-dev-shells:
 # protocol version. Needs network access. Runs `nix develop`.
 test-sui-mainnet-replay:
     bash tests/test_sui_replays_current_mainnet.sh
+
+# The `miden`, `fuel` and `solana` shells are exported exactly where their SDK
+# package exists (Linux), and the shells exported on Darwin evaluate.
+test-recorder-dev-shells:
+    bash tests/test_recorder_dev_shells_evaluate.sh

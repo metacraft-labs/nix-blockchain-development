@@ -12,6 +12,9 @@
 
   inputs = {
     nixos-modules.url = "github:metacraft-labs/devops-modules";
+    # The org's single Reprobuild pin (`pins/reprobuild.json`); read for the
+    # `ci` shell's RunQuota, see `runquota` below.
+    metacraft-github-actions.url = "github:metacraft-labs/metacraft-github-actions/dev";
 
     nixpkgs.follows = "nixos-modules/nixpkgs";
     nixpkgs-unstable.follows = "nixos-modules/nixpkgs-unstable";
@@ -63,18 +66,39 @@
           pkgs,
           ...
         }:
+        let
+          # RunQuota for the `ci` shell, so `just test-runquota-bridge` (which
+          # needs `runquota` and `runquotad`) runs there and in CI. It comes
+          # from the org's single Reprobuild pin, metacraft-github-actions'
+          # `pins/reprobuild.json`, which devops-modules also reads for its
+          # `packages.<system>.runquota`: this is the RunQuota the pinned
+          # `repro` locks. It is read from the pin directly because the
+          # devops-modules revision this flake locks predates that export, and
+          # the RunQuota its own Reprobuild input locks is too old for the test
+          # (its runquotad has no --cpu-pressure-file). `getFlake` stays pure:
+          # the pin's flakeRef carries both rev and narHash.
+          runquota =
+            (builtins.getFlake inputs.metacraft-github-actions.pins.reprobuild.flakeRef)
+            .inputs.runquota-src.packages.${system}.default;
+        in
         {
           _module.args.pkgs = import nixpkgs {
             inherit system;
             config.allowUnfree = true;
           };
-          # These SDKs currently exist only on Linux. Four additionally use
+          # These SDKs currently exist only on Linux (see
+          # packages/all-packages.nix), and a shell is exported only where its
+          # SDK is, so a consumer can test `devShells.<system> ? <shell>`
+          # instead of failing at evaluation. Four zkVM shells additionally use
           # upstream x86_64-only guest toolchains. zkWasm is deliberately absent:
           # its package is marked broken and cannot form an evaluable dev shell.
           devShells =
             pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
               {
                 nexus = import ./shells/nexus.nix { inherit pkgs self'; };
+                miden = import ./shells/miden.nix { inherit pkgs self'; };
+                fuel = import ./shells/fuel.nix { inherit pkgs self'; };
+                solana = import ./shells/solana.nix { inherit pkgs self'; };
               }
               // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
                 jolt = import ./shells/jolt.nix { inherit pkgs self'; };
@@ -88,13 +112,10 @@
                 inherit pkgs self';
               };
               ci = import ./shells/ci.nix {
-                inherit pkgs config;
+                inherit pkgs config runquota;
               };
               evm = import ./shells/evm.nix { inherit pkgs; };
-              solana = import ./shells/solana.nix { inherit pkgs self'; };
-              miden = import ./shells/miden.nix { inherit pkgs self'; };
               move = import ./shells/move.nix { inherit pkgs self'; };
-              fuel = import ./shells/fuel.nix { inherit pkgs self'; };
               polkavm = import ./shells/polkavm.nix { inherit pkgs self'; };
               cairo = import ./shells/cairo.nix { inherit pkgs self'; };
               circom-recorder = import ./shells/circom-recorder.nix { inherit pkgs self'; };

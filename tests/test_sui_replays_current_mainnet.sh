@@ -83,6 +83,12 @@ active_address: ~
 EOF
 echo '[]' >"$WORK/sui.keystore"
 
+# Realise the shell under a RunQuota lease first (scripts/runquota-bridge.sh; RQ= turns it off): on
+# Linux it builds `sui` from source, and `nix develop` has no width adapter, so the build is a
+# bridged `nix build` and the `nix develop` below finds the shell already built.
+system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+"$REPO/scripts/runquota-bridge.sh" run -- nix build --no-write-lock-file --no-link "$REPO#devShells.$system.move" \
+  || fail "the move shell does not build"
 if ! nix develop --no-write-lock-file "$REPO#move" -c \
     sui replay --client.config "$WORK/client.yaml" -d "$digest" \
     --trace -o "$WORK/out" --quiet >"$WORK/replay.log" 2>&1; then
