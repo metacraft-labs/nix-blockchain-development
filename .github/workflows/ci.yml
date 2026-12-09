@@ -27,6 +27,18 @@ jobs:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-lint.yml@dev
     secrets:
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+      # This repo has no NIX_GITHUB_TOKEN secret, so with only that passed the
+      # lint job ran without any GitHub token: setup-nix wrote no access-token,
+      # and its `nix run github:metacraft-labs/devops-modules/dev#...` step was
+      # refused by the anonymous API rate limit (HTTP 403). The org provides
+      # GH_READ_METACRAFT_PRIVATE_REPOS, which the reusable workflow uses when
+      # NIX_GITHUB_TOKEN is unset. CI_TOKEN_PROVIDER_PRIVATE_KEY is its declared
+      # fallback after that: with the org variable CI_TOKEN_PROVIDER_APP_ID it
+      # mints a short-lived read-only token. Secrets do not reach a reusable
+      # workflow unless passed by name, and passing one it does not declare is
+      # a workflow error.
+      GH_READ_METACRAFT_PRIVATE_REPOS: ${{ secrets.GH_READ_METACRAFT_PRIVATE_REPOS }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
   # tests/test_runquota_bridge.sh proves that the devShell builds of
   # scripts/ci.sh and scripts/ci-all.sh take a RunQuota lease and run at the
   # granted width, so concurrent sessions stay within a private daemon's CPU
@@ -74,8 +86,13 @@ jobs:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-flake-checks-ci-matrix.yml@dev
     secrets:
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+      # As for `lint`: NIX_GITHUB_TOKEN is not set in this repo, so without
+      # the org token the matrix falls back to github.token, which is scoped
+      # to this repo only. The reusable workflow prefers NIX_GITHUB_TOKEN, then
+      # this one. It declares no token-provider App secrets.
+      GH_READ_METACRAFT_PRIVATE_REPOS: ${{ secrets.GH_READ_METACRAFT_PRIVATE_REPOS }}
       # The private Attic cache (vars.SUBSTITUTERS). The reusable workflow
-      # declares both of these, but this job passed NO secrets at all, so the
+      # declares both of these, but this job used to pass neither, so the
       # substituter probe got HTTP 401 and probe-substituters.sh dropped the
       # cache -- every run rebuilt from source. `main`'s 5a865a961 ("ci: use
       # Attic cache") wired this against the OLD nixos-modules workflow; this
