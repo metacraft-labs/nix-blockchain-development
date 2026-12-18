@@ -111,6 +111,22 @@ crane.buildPackage (
       sed -i '/"add"/{n;s/--git/--path/;n;s|".*"|"'$out'/runtime"|}' cli/src/command/host.rs
     '';
 
+    # `cli` is a workspace member (package `cargo-nexus`) but not a default
+    # member, and this postPatch only matters if that binary is installed.
+    # `checks.<system>.nexus` is this package, so the install check is the
+    # flake check that the CLI is present and runs.
+    doInstallCheck = true;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      if ! "$out/bin/cargo-nexus" --help; then
+        echo "expected $out/bin/cargo-nexus --help to exit 0" >&2
+        echo "bin contents:" >&2
+        ls -la "$out/bin" >&2
+        exit 1
+      fi
+      runHook postInstallCheck
+    '';
+
     doCheck = false;
   }
 )
