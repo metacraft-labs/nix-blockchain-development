@@ -111,6 +111,12 @@ crane.buildPackage (
       sed -i '/"add"/{n;s/--git/--path/;n;s|".*"|"'$out'/runtime"|}' cli/src/command/host.rs
     '';
 
+    # crane's default `cargoExtraArgs` is `--locked`, which builds only the
+    # workspace default members and skips `cli`. Keep `--locked` and select
+    # `cargo-nexus` so the install phase links that binary as well as the
+    # source tree and the toolchain.
+    cargoExtraArgs = "--locked -p cargo-nexus";
+
     # `cli` is a workspace member (package `cargo-nexus`) but not a default
     # member, and this postPatch only matters if that binary is installed.
     # `checks.<system>.nexus` is this package, so the install check is the
