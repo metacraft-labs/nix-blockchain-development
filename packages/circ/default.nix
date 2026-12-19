@@ -15,13 +15,13 @@
 let
   commonArgs = rec {
     pname = "circ";
-    version = "unstable-2024-04-17";
+    version = "0-unstable-2026-12-17";
 
     src = fetchFromGitHub {
       owner = "circify";
       repo = "circ";
-      rev = "7f6d0a00fe1298bc02d98c34db191afc4b46c943";
-      hash = "sha256-pYG6IYGHv4DwizCdVZbOS4DUxwNtwQVcPU66fDxTxg0=";
+      rev = "b4fda56f54795b9e77e5858554c315ef4d32ce5d";
+      hash = "sha256-6LEjP6F1/Dn7RK+c2D4THiNV1Hu7MKM1A4niQVFFefo=";
     };
 
     # circ's crates set `#![deny(warnings)]`, so every lint a newer rustc adds
