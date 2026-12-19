@@ -1,0 +1,65 @@
+--- a/cli/src/command/host.rs
++++ b/cli/src/command/host.rs
+@@ -16,21 +16,16 @@
+ }
+ 
+ pub fn handle_command(args: HostArgs) -> anyhow::Result<()> {
+-    let path = args.path;
+-    let rev = args.rev;
+-    let mut tag = args.tag;
+-
+-    if rev.is_none() && tag.is_none() {
+-        // default to current release
+-        tag = Some(String::from("0.3.1"));
++    // The new crates depend on the Nexus sources installed with this binary,
++    // so no other git revision can be selected.
++    if args.rev.is_some() || args.tag.is_some() {
++        anyhow::bail!("--rev and --tag are not supported: the host and guest crates use the Nexus sources in @out@");
+     }
+ 
+-    setup_crate(path, rev, tag)
++    setup_crate(args.path)
+ }
+ 
+-fn setup_crate(host_path: PathBuf, rev: Option<String>, tag: Option<String>) -> anyhow::Result<()> {
+-    assert!(rev.is_some() || tag.is_some());
+-
++fn setup_crate(host_path: PathBuf) -> anyhow::Result<()> {
+     let host_str = host_path
+         .to_str()
+         .context("path is not a valid UTF-8 string")?;
+@@ -38,19 +33,14 @@
+     let guest_path = host_path.join("src").join("guest");
+     let guest_str = guest_path.to_str().unwrap();
+ 
+-    let arg = if rev.is_some() { "--rev" } else { "--tag" };
+-    let ver = if let Some(v) = rev { v } else { tag.unwrap() };
+-
+     // run cargo to setup project
+     cargo(None, ["new", host_str])?;
+     cargo(
+         Some(&host_path),
+         [
+             "add",
+-            "--git",
+-            "https://github.com/nexus-xyz/nexus-zkvm.git",
+-            arg,
+-            &ver,
++            "--path",
++            "@out@/sdk",
+             "nexus-sdk",
+         ],
+     )?;
+@@ -90,10 +80,8 @@
+         Some(&guest_path),
+         [
+             "add",
+-            "--git",
+-            "https://github.com/nexus-xyz/nexus-zkvm.git",
+-            arg,
+-            &ver,
++            "--path",
++            "@out@/runtime",
+             "nexus-rt",
+         ],
+     )?;

@@ -7,6 +7,7 @@
   pkg-config,
   openssl,
   cmake,
+  runtimeShell,
   ...
 }:
 let
@@ -107,29 +108,60 @@ crane.buildPackage (
   // rec {
     inherit cargoArtifacts;
 
+    # `cargo nexus host` creates a host crate depending on `nexus-sdk` and a
+    # guest crate depending on `nexus-rt`, both fetched from the nexus-zkvm
+    # git repository. Point them at the sources this package installs
+    # (`$out/sdk`, `$out/runtime`) instead, so the CLI and the crates it sets
+    # up are the same revision. A patch rather than a sed script, so that an
+    # upstream change to host.rs fails the build instead of being skipped.
+    patches = [ ./cargo-nexus-host-local-sources.patch ];
+
     postPatch = commonArgs.postPatch + ''
-      sed -i '/"add"/{n;s/--git/--path/;n;s|".*"|"'$out'/runtime"|}' cli/src/command/host.rs
+      substituteInPlace cli/src/command/host.rs --subst-var out
     '';
 
     # crane's default `cargoExtraArgs` is `--locked`, which builds only the
-    # workspace default members and skips `cli`. Keep `--locked` and select
-    # `cargo-nexus` so the install phase links that binary as well as the
-    # source tree and the toolchain.
+    # workspace default members, and those leave out `cli` (package
+    # `cargo-nexus`). Keep `--locked` and select `cargo-nexus`, so the install
+    # phase links bin/cargo-nexus beside the source tree and the toolchain.
     cargoExtraArgs = "--locked -p cargo-nexus";
 
-    # `cli` is a workspace member (package `cargo-nexus`) but not a default
-    # member, and this postPatch only matters if that binary is installed.
     # `checks.<system>.nexus` is this package, so the install check is the
-    # flake check that the CLI is present and runs.
+    # flake check: bin/cargo-nexus must run, and `cargo nexus host` must
+    # create crates that resolve against the installed sources. It runs
+    # offline, on the vendored dependencies of the build. Cargo resolves
+    # vendored git sources only from a lock file, so the `cargo` that
+    # cargo-nexus runs (it honours $CARGO) gives the new host crate this
+    # package's Cargo.lock before the first `cargo add`. Online, `cargo nexus
+    # host` needs no lock file.
     doInstallCheck = true;
     installCheckPhase = ''
       runHook preInstallCheck
-      if ! "$out/bin/cargo-nexus" --help; then
-        echo "expected $out/bin/cargo-nexus --help to exit 0" >&2
-        echo "bin contents:" >&2
-        ls -la "$out/bin" >&2
-        exit 1
+
+      "$out/bin/cargo-nexus" --help
+
+      demo="$TMPDIR/cargo-nexus-host-check"
+      cat > "$TMPDIR/cargo" <<EOF
+      #!${runtimeShell}
+      if [ "\$1" = add ] && [ "\$PWD" = "$demo" ] && [ ! -e Cargo.lock ]; then
+        install -m 644 "$out/Cargo.lock" Cargo.lock
       fi
+      exec "$out/bin/cargo" "\$@"
+      EOF
+      chmod +x "$TMPDIR/cargo"
+      CARGO="$TMPDIR/cargo" CARGO_NET_OFFLINE=true \
+        "$out/bin/cargo-nexus" nexus host "$demo"
+      for crate in "sdk:$demo" "runtime:$demo/src/guest"; do
+        dir="''${crate#*:}"
+        "$out/bin/cargo" metadata --offline --format-version 1 \
+          --manifest-path "$dir/Cargo.toml" > "$TMPDIR/metadata.json"
+        if ! grep -qF "\"manifest_path\":\"$out/''${crate%%:*}/Cargo.toml\"" "$TMPDIR/metadata.json"; then
+          echo "$dir does not depend on $out/''${crate%%:*}:" >&2
+          cat "$dir/Cargo.toml" >&2
+          exit 1
+        fi
+      done
+
       runHook postInstallCheck
     '';
 
