@@ -9,7 +9,7 @@
 let
   commonArgs = rec {
     pname = "miden";
-    version = "0.22.0";
+    version = "0.36.7";
 
     nativeBuildInputs = [
       pkg-config
@@ -20,7 +20,7 @@ let
       owner = "0xPolygonMiden";
       repo = "miden-vm";
       rev = "v${version}";
-      hash = "sha256-hF/sRTCFwefnzg0mclgWlMPKwAIPRftHnsEc7qoOqOI=";
+      hash = "sha256-5hNwEi3Lo72m7uCoSr6S0mg4ZlzO8LTMy0s14DyHnP4=";
     };
   };
 
