@@ -7,7 +7,7 @@
 }:
 clangStdenv.mkDerivation rec {
   name = "eos-vm";
-  version = "1.0.0-rc1";
+  version = "0-unstable-2026-12-18";
   buildInputs = with pkgs; [
     llvm
     curl.dev
@@ -30,7 +30,7 @@ clangStdenv.mkDerivation rec {
 
   src = fetchgit {
     url = "https://github.com/AntelopeIO/eos-vm";
-    rev = "329db27d888dce32c96b4f209cdea45f1d07e5e7";
-    sha256 = "sha256-uRNj/iOt6cuGZcdQrYjYO3qyu6RBNQh+uT2AAmPoH14=";
+    rev = "7d075e705d1d5e20e88d8ac5cd3e32a0b2e70563";
+    sha256 = "sha256-HVpdi5gj8jHB/sctCf7HAaMZ7FKL3ufmdDOgw9fPKrI=";
   };
 }
