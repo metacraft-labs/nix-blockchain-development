@@ -25,13 +25,13 @@ let
 in
 buildGoModule' rec {
   pname = "wasmd";
-  version = "0.61.6";
+  version = "0.80.0";
 
   src = fetchFromGitHub {
     owner = "CosmWasm";
     repo = "wasmd";
     rev = "v${version}";
-    hash = "sha256-mKWZZzd/tdw76l43XUwXkTOHcNuSyPk/yctjIMBKVIs=";
+    hash = "sha256-7wNMqFJEwgXRbd7Grba79ARnhmTA5lkawlOZ1YioHhM=";
   };
 
   proxyVendor = true;
