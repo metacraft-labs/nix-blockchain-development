@@ -10,7 +10,7 @@
 let
   commonArgs = rec {
     pname = "sp1";
-    version = "unstable-2025-03-10";
+    version = "6.10.0-unstable-2026-12-18";
 
     nativeBuildInputs = [
       pkg-config
@@ -20,8 +20,8 @@ let
     src = fetchFromGitHub {
       owner = "succinctlabs";
       repo = "sp1";
-      rev = "342422d99bd9b68aee718b70a53446dfe7ee3f3a";
-      hash = "sha256-z3PbRb3Oj2+GCXnnM3EBVP9+oZU7C6o3mwRpjN2z7gU=";
+      rev = "c2541486e5f9e1941b56e64347d8e7c43b9c4578";
+      hash = "sha256-wbb+E7N+/NabaQ/3oweEW7/S5t9P017/q1Gt1Nt2RIM=";
       fetchSubmodules = true;
     };
   };
