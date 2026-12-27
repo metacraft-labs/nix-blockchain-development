@@ -64,7 +64,7 @@ jobs:
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN || secrets.GH_READ_METACRAFT_PRIVATE_REPOS || github.token }}
           # vars.SUBSTITUTERS is the private Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
 
       # `-i` clears the runner's environment, so the tools come from the dev
       # shell alone and a runquota installed on the host cannot hide one the
