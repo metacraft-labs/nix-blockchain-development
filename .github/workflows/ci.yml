@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-lint.yml@dev
     secrets:
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
@@ -48,6 +49,7 @@ jobs:
   # test stubs `nix`); without them it exits 2, which fails the job. It reads
   # /proc, so it is Linux-only.
   runquota-bridge:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The test takes about a minute; the bound stops a hung run from holding a
     # self-hosted runner for the 6-hour default.
     timeout-minutes: 20
@@ -83,6 +85,7 @@ jobs:
         run: nix develop -i -k HOME -k USER -k TERM .#ci -c bash tests/test_runquota_bridge.sh --mutate
 
   ci:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-flake-checks-ci-matrix.yml@dev
     secrets:
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
