@@ -103,7 +103,9 @@ jobs:
       # Reads with ATTIC_PULL_TOKEN, falls back to ATTIC_TOKEN, uploads only
       # with ATTIC_TOKEN.
       ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      # The upload key only where this repository's own branches or a person start
+      # the run; a pull request reads the cache with ATTIC_PULL_TOKEN.
+      ATTIC_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && secrets.ATTIC_TOKEN || '' }}
     with:
       runners: | # json
         {
