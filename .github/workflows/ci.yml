@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-lint.yml@dev
     secrets:
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
@@ -48,6 +49,7 @@ jobs:
   # test stubs `nix`); without them it exits 2, which fails the job. It reads
   # /proc, so it is Linux-only.
   runquota-bridge:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The test takes about a minute; the bound stops a hung run from holding a
     # self-hosted runner for the 6-hour default.
     timeout-minutes: 20
@@ -64,7 +66,7 @@ jobs:
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN || secrets.GH_READ_METACRAFT_PRIVATE_REPOS || github.token }}
           # vars.SUBSTITUTERS is the private Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
 
       # `-i` clears the runner's environment, so the tools come from the dev
       # shell alone and a runquota installed on the host cannot hide one the
@@ -83,6 +85,7 @@ jobs:
         run: nix develop -i -k HOME -k USER -k TERM .#ci -c bash tests/test_runquota_bridge.sh --mutate
 
   ci:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-flake-checks-ci-matrix.yml@dev
     secrets:
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
@@ -100,7 +103,9 @@ jobs:
       # Reads with ATTIC_PULL_TOKEN, falls back to ATTIC_TOKEN, uploads only
       # with ATTIC_TOKEN.
       ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      # The upload key only where this repository's own branches or a person start
+      # the run; a pull request reads the cache with ATTIC_PULL_TOKEN.
+      ATTIC_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && secrets.ATTIC_TOKEN || '' }}
     with:
       runners: | # json
         {

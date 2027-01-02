@@ -18,11 +18,15 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      - uses: tibdex/github-app-token@v2.1.0
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: generate-token
         with:
-          app_id: ${{ secrets.NIX_FLAKE_UPDATE_PR_BOT_APP_ID }}
-          private_key: ${{ secrets.NIX_FLAKE_UPDATE_PR_BOT_APP_PRIVATE_KEY }}
+          # Client ID of the nix-flake-update-bot App; public, not a secret.
+          client-id: Iv1.1b09c2f8123a4f2a
+          private-key: ${{ secrets.NIX_FLAKE_UPDATE_PR_BOT_APP_PRIVATE_KEY }}
+          # No owner/repositories: the token covers this repository only.
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Update flake packages
         uses: metacraft-labs/nix-update-action@main
