@@ -5,13 +5,13 @@
 }:
 buildGoModule rec {
   pname = "gaia";
-  version = "15.1.0";
+  version = "29.2.1";
 
   src = fetchFromGitHub {
     owner = "cosmos";
     repo = "gaia";
     rev = "v${version}";
-    sha256 = "sha256-lCglXCEkKNlpcjcsQcWz7vrl3/RQhUOMhOWos0bof/M=";
+    sha256 = "sha256-CwKTsd3Vq9wa8Z9SAe/01GRRTyhQIjNEsZTr1HPRZSA=";
   };
 
   vendorHash = "sha256-cnl3LsZiaMtFdTeYV5FcGWW9WnusqOKY/KmxC8I8Cw0=";
